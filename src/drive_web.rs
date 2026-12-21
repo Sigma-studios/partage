@@ -712,6 +712,7 @@ pub(crate) fn room(app: &App, folder: &Node) -> anyhow::Result<Option<(u64, u64)
 
 async fn link_page(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path(token): Path<String>,
     Query(q): Query<PageQuery>,
 ) -> Response {
@@ -729,7 +730,13 @@ async fn link_page(
                 || t.starts_with("audio/")
                 || t == "application/pdf"
         });
-        return Html(drive_html::shared_file(&token, &root, viewable)).into_response();
+        let file_url = format!(
+            "{}/d/{}/file/{}?inline=1",
+            base_url(&app, &headers),
+            enc(&token),
+            enc(&root.id)
+        );
+        return Html(drive_html::shared_file(&token, &root, viewable, &file_url)).into_response();
     }
     let here = if link.mode.can_read() {
         match reachable(&app, &root, q.f.as_deref()) {
@@ -804,7 +811,7 @@ async fn link_file(
         _ => return not_found(),
     };
     let head = method == Method::HEAD;
-    if !head && headers.get(header::RANGE).is_none() {
+    if !head && headers.get(header::RANGE).is_none() && !link_preview(&headers) {
         app.db.count_link_use(&token);
     }
     drive::serve(
@@ -816,6 +823,14 @@ async fn link_file(
         q.inline.is_some(),
     )
     .await
+}
+
+/// Discord fetching a file to show it in a chat: not someone downloading it.
+fn link_preview(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|ua| ua.contains("Discordbot"))
 }
 
 pub(crate) fn link_actor(link: &Link) -> String {

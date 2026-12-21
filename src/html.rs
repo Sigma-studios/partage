@@ -79,6 +79,11 @@ pub fn time(ts: i64) -> String {
 }
 
 pub(crate) fn page(title: &str, body: &str, scripts: &[&str]) -> String {
+    page_with_head(title, "", body, scripts)
+}
+
+/// A page with extra tags in its `<head>` (link previews), already escaped.
+pub(crate) fn page_with_head(title: &str, head: &str, body: &str, scripts: &[&str]) -> String {
     let mut js = COMMON.to_string();
     for s in scripts {
         js += s;
@@ -89,7 +94,7 @@ pub(crate) fn page(title: &str, body: &str, scripts: &[&str]) -> String {
          <meta name=\"robots\" content=\"noindex\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
          <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\
-         <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">\
+         <link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">{head}\
          <title>{} · partage</title><style>{CSS}</style></head>\
          <body><main>{body}</main><script>{js}</script></body></html>",
         esc(title)
@@ -188,7 +193,11 @@ fn drop_zone(mode: &str, plain: &str, secret: &str, max: Option<u64>) -> String 
             "choose a file",
         )
     };
-    let shown = if mode == "invite-secret" { secret_what } else { what };
+    let shown = if mode == "invite-secret" {
+        secret_what
+    } else {
+        what
+    };
     // The "Create secret link" button shows once some text is written: on the
     // options line for the admin, under the text otherwise.
     let send_text = "<button type=\"button\" id=\"send-text\" hidden>Create secret link</button>";

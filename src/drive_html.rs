@@ -4,7 +4,8 @@
 use crate::{
     drive_db::{Link, Mode, Node, ROOT, Version},
     html::{
-        LOGO, admin_header, bar_class, copy_link, esc, flash_box, fmt_bytes, page, percent, time,
+        LOGO, admin_header, bar_class, copy_link, esc, flash_box, fmt_bytes, page, page_with_head,
+        percent, time,
     },
     now,
 };
@@ -490,8 +491,38 @@ fn public_header() -> String {
     format!("<header><h1><span class=\"brand\">{LOGO}partage</span></h1></header>")
 }
 
-pub fn shared_file(token: &str, n: &Node, viewable: bool) -> String {
+/// `file_url` is the file's absolute address, served inline: link previews
+/// (Discord, Slack…) embed it as a video or image.
+pub fn shared_file(token: &str, n: &Node, viewable: bool, file_url: &str) -> String {
     let t = esc(token);
+    let ct = n.content_type.as_deref().unwrap_or("");
+    let u = esc(file_url);
+    let mut head = format!(
+        "<meta property=\"og:site_name\" content=\"partage\">\
+         <meta property=\"og:title\" content=\"{}\">",
+        esc(&n.name)
+    );
+    if ct.starts_with("video/") {
+        // The Drive doesn't know the video's size; previews fit it in this box.
+        head += &format!(
+            "<meta property=\"og:type\" content=\"video.other\">\
+             <meta property=\"og:video\" content=\"{u}\">\
+             <meta property=\"og:video:url\" content=\"{u}\">\
+             <meta property=\"og:video:secure_url\" content=\"{u}\">\
+             <meta property=\"og:video:type\" content=\"{}\">\
+             <meta property=\"og:video:width\" content=\"1280\">\
+             <meta property=\"og:video:height\" content=\"720\">",
+            esc(ct)
+        );
+    } else if ct.starts_with("image/") {
+        head += &format!(
+            "<meta property=\"og:type\" content=\"website\">\
+             <meta property=\"og:image\" content=\"{u}\">\
+             <meta property=\"og:image:type\" content=\"{}\">\
+             <meta name=\"twitter:card\" content=\"summary_large_image\">",
+            esc(ct)
+        );
+    }
     let open = if viewable {
         format!(
             "<a class=\"button plain-link\" href=\"/d/{t}/file/{}?inline=1\">Open</a>",
@@ -508,7 +539,7 @@ pub fn shared_file(token: &str, n: &Node, viewable: bool) -> String {
         fmt_bytes(n.size),
         esc(&n.id),
     );
-    page(&n.name, &body, &[])
+    page_with_head(&n.name, &head, &body, &[])
 }
 
 pub struct Shared<'a> {
