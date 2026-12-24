@@ -211,7 +211,8 @@ pub fn main(args: Vec<String>) -> anyhow::Result<()> {
         };
         let obj = a.copy.join("objects").join(&v.object[..2]).join(&v.object);
         let result = (|| {
-            let src = std::fs::File::open(&obj).context("its object is not in the copy")?;
+            let src = std::fs::File::open(&obj)
+                .context("its object is not in the copy (what apps delete is only kept 7 days)")?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }

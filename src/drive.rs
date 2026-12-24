@@ -7,7 +7,7 @@
 use crate::{
     App, alert,
     crypt::{self, Key, Opener, RECORD, Sealer},
-    drive_db::{self, NewFile, Node},
+    drive_db::{self, NewFile, Node, Refused, S3Put},
     html, now,
     remote::{BoxConfig, Remote},
     replique,
@@ -53,6 +53,8 @@ pub struct Drive {
     pub wake: tokio::sync::Notify,
     /// The last change to the tree, for the manifest's quiet period.
     pub last_change: Mutex<Option<Instant>>,
+    /// The first change by an app no manifest has yet: those wait longer.
+    pub app_change: Mutex<Option<Instant>>,
     pub box_limit: AtomicU64,
     pub local_limit: AtomicU64,
     /// Sealed bytes of uploads in progress.
@@ -69,6 +71,7 @@ impl Drive {
     pub fn open(data: &std::path::Path, db: &crate::db::Db) -> anyhow::Result<Self> {
         let dir = data.join("drive");
         std::fs::create_dir_all(dir.join("objects"))?;
+        std::fs::create_dir_all(dir.join("parts"))?;
         let key = Key::load_or_create(&dir.join("key"))?;
         let ssh_key = crate::remote::load_or_create_key(&dir.join("ssh_ed25519"))?;
         let setting = |k: &str, default: u64| {
@@ -96,6 +99,7 @@ impl Drive {
             remote: RwLock::new(remote),
             wake: Default::default(),
             last_change: Mutex::new(dirty.then(Instant::now)),
+            app_change: Default::default(),
             box_limit: AtomicU64::new(setting("drive_box_limit", DEFAULT_BOX_LIMIT)),
             local_limit: AtomicU64::new(setting("drive_local_limit", DEFAULT_LOCAL_LIMIT)),
             inflight: AtomicU64::new(0),
@@ -137,6 +141,34 @@ pub fn changed(app: &App) {
     app.drive.wake.notify_one();
 }
 
+/// An app changed its bucket. Apps change things all day long, and a manifest
+/// lists the whole tree: the sync loop writes one an hour for them at most.
+pub fn changed_by_app(app: &App) {
+    let first = {
+        let mut c = app.drive.app_change.lock().unwrap();
+        let first = c.is_none();
+        c.get_or_insert_with(Instant::now);
+        first
+    };
+    if first && let Err(e) = app.db.set_setting("drive_dirty", "1") {
+        tracing::error!("marking the Drive changed: {e:#}");
+    }
+}
+
+/// A part of an app's key, which is kept to the letter or refused.
+pub fn check_key_part(part: &str) -> Result<(), String> {
+    if part.is_empty() || part == "." || part == ".." {
+        return Err("Keys cannot have empty, “.” or “..” parts between slashes.".into());
+    }
+    if part.contains('\\') || part.chars().any(char::is_control) {
+        return Err("Keys cannot contain backslashes or control characters.".into());
+    }
+    if part.len() > 255 {
+        return Err("Each part of a key between slashes can be 255 bytes at most.".into());
+    }
+    Ok(())
+}
+
 /// A name for a file or folder, or why it cannot be one.
 pub fn check_name(raw: &str) -> Result<String, String> {
     let name: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
@@ -157,12 +189,17 @@ pub enum DriveError {
     Full(String),
     Gone(String),
     Unavailable(String),
+    /// An app's file cannot take its place.
+    Refused(Refused),
     Internal(anyhow::Error),
 }
 
 impl From<anyhow::Error> for DriveError {
     fn from(e: anyhow::Error) -> Self {
-        Self::Internal(e)
+        match e.downcast::<Refused>() {
+            Ok(r) => Self::Refused(r),
+            Err(e) => Self::Internal(e),
+        }
     }
 }
 
@@ -180,6 +217,7 @@ impl DriveError {
             Self::Full(m) => (StatusCode::INSUFFICIENT_STORAGE, m),
             Self::Gone(m) => (StatusCode::GONE, m),
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+            Self::Refused(r) => (StatusCode::CONFLICT, r.to_string()),
             Self::Internal(e) => {
                 tracing::error!("drive: {e:#}");
                 (
@@ -210,12 +248,14 @@ pub struct Upload {
     /// name (links).
     pub replace: bool,
     pub by: String,
-    /// Folder size limits apply (uploads through links).
+    /// Folder size limits apply (uploads through links, and by apps).
     pub limited: bool,
+    /// `path` is an app's key: kept to the letter, or refused.
+    pub exact: bool,
 }
 
 /// Removes an upload from the counts when it ends, however it ends.
-struct InFlight {
+pub(crate) struct InFlight {
     app: Arc<App>,
     sealed: u64,
     id: u64,
@@ -228,20 +268,30 @@ impl Drop for InFlight {
     }
 }
 
-enum Sink {
+/// Counts `sealed` bytes as being written until the result is dropped.
+pub(crate) fn hold(app: &Arc<App>, sealed: u64) -> InFlight {
+    app.drive.inflight.fetch_add(sealed, Relaxed);
+    InFlight {
+        app: app.clone(),
+        sealed,
+        id: rand::random(),
+    }
+}
+
+pub(crate) enum Sink {
     Local(tokio::fs::File, PathBuf),
     Remote(Box<crate::remote::RemoteWriter>),
 }
 
 impl Sink {
-    async fn write(&mut self, buf: &[u8]) -> anyhow::Result<()> {
+    pub(crate) async fn write(&mut self, buf: &[u8]) -> anyhow::Result<()> {
         match self {
             Self::Local(f, _) => Ok(f.write_all(buf).await?),
             Self::Remote(w) => w.write(buf).await,
         }
     }
 
-    async fn abort(self) {
+    pub(crate) async fn abort(self) {
         match self {
             Self::Local(f, p) => {
                 drop(f);
@@ -256,7 +306,7 @@ impl Sink {
 pub const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// How long a piece may stall before its request gives up (the upload stays,
 /// to be resumed).
-const PIECE_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const PIECE_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// An upload in progress: the space is held for it, its object is being
 /// sealed into its sink, and it can be continued piece by piece from where
@@ -280,6 +330,19 @@ pub struct Session {
     remote: Option<Arc<Remote>>,
     _inflight: InFlight,
     run: Option<replique::RunGuard>,
+    /// Set for a file an app stores, before `finish`: it takes exactly the
+    /// name asked for, with these.
+    pub s3: Option<S3Put>,
+}
+
+/// A session dropped midway (the client went away) leaves no file behind; on
+/// the box, the sync loop cleans up.
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(Sink::Local(_, path)) = &self.sink {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Session {
@@ -298,7 +361,12 @@ impl Session {
         }
         let mut parts = Vec::new();
         for p in up.path.split('/').filter(|p| !p.is_empty()) {
-            parts.push(check_name(p).map_err(DriveError::Bad)?);
+            parts.push(if up.exact {
+                check_key_part(p).map_err(DriveError::Bad)?;
+                p.to_string()
+            } else {
+                check_name(p).map_err(DriveError::Bad)?
+            });
         }
         let Some(name) = parts.pop() else {
             return Err(DriveError::Bad("The file has no name.".into()));
@@ -398,6 +466,7 @@ impl Session {
             _inflight: inflight,
             run,
             up,
+            s3: None,
         })
     }
 
@@ -513,7 +582,20 @@ impl Session {
             replace: self.up.replace,
             added_by: &self.up.by,
             now: now(),
-        })?;
+            s3: self.s3.as_ref(),
+        });
+        let node = match node {
+            Ok(n) => n,
+            // Nothing will ever use the object: do not leave it uncounted.
+            Err(e) => {
+                if local {
+                    let _ = tokio::fs::remove_file(d.object_path(&hash)).await;
+                } else if let Some(r) = &self.remote {
+                    let _ = r.remove(&r.cfg.object_path(&hash)).await;
+                }
+                return Err(e.into());
+            }
+        };
         tracing::info!(
             "drive: stored {} ({}, {})",
             node.name,
@@ -524,7 +606,11 @@ impl Session {
                 "on the Storage Box"
             }
         );
-        changed(&app);
+        if self.s3.is_some() {
+            changed_by_app(&app);
+        } else {
+            changed(&app);
+        }
         let app2 = app.clone();
         tokio::spawn(async move { alert::check_drive_usage(&app2).await });
         Ok(node)
@@ -721,6 +807,28 @@ pub async fn serve(
 /// The plain bytes `start..end` of an object, from this server's copy if
 /// there is one, else from the box.
 pub async fn open_range(app: &Arc<App>, hash: &str, start: u64, end: u64) -> anyhow::Result<Body> {
+    Ok(Body::from_stream(open_stream(app, hash, start, end).await?))
+}
+
+pub(crate) type Pieces = tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>;
+
+/// The same, as a stream.
+pub async fn open_stream(
+    app: &Arc<App>,
+    hash: &str,
+    start: u64,
+    end: u64,
+) -> anyhow::Result<impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + Sync + use<>>
+{
+    Ok(tokio_stream_from(open_pieces(app, hash, start, end).await?))
+}
+
+pub(crate) async fn open_pieces(
+    app: &Arc<App>,
+    hash: &str,
+    start: u64,
+    end: u64,
+) -> anyhow::Result<Pieces> {
     let d = &app.drive;
     let obj = app
         .db
@@ -747,7 +855,8 @@ fn d_touch(app: &App, hash: &str) {
     app.db.touch_object(hash, now());
 }
 
-fn stream_range<R>(key: Key, reader: R, sealed: u64, start: u64, end: u64) -> Body
+/// Opens the records holding `start..end` (not empty) of a sealed file.
+pub(crate) fn stream_range<R>(key: Key, reader: R, sealed: u64, start: u64, end: u64) -> Pieces
 where
     R: AsyncRead + AsyncSeek + Unpin + Send + 'static,
 {
@@ -758,12 +867,12 @@ where
             let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
         }
     });
-    Body::from_stream(tokio_stream_from(rx))
+    rx
 }
 
 fn tokio_stream_from(
-    mut rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
-) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    mut rx: Pieces,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + Sync {
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 

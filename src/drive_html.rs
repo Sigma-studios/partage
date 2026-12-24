@@ -432,12 +432,38 @@ pub struct TrashItem {
     pub from: String,
 }
 
-pub fn trash(flash_text: Option<String>, error: bool, items: &[TrashItem]) -> String {
+/// `apps` is set for what apps deleted from their buckets: the forms to take
+/// it back by the bucket.
+pub fn trash(
+    flash_text: Option<String>,
+    error: bool,
+    items: &[TrashItem],
+    has_buckets: bool,
+    apps: Option<&str>,
+) -> String {
     let mut b = admin_header("");
     b += &flash(&flash_text, error);
-    b += "<section><nav class=\"crumbs\"><a href=\"/drive\">Drive</a><span class=\"muted\"> / </span><strong>Trash</strong></nav>\
-          <p class=\"muted\">Deleted files and folders stay here 30 days, then go for good. \
-          Their copies on the PC are kept a while longer.</p>";
+    if let Some(forms) = apps {
+        b += &format!(
+            "<section><nav class=\"crumbs\"><a href=\"/drive\">Drive</a><span class=\"muted\"> / </span>\
+             <a href=\"/drive/trash\">Trash</a><span class=\"muted\"> / </span><strong>Deleted by apps</strong></nav>\
+             <p class=\"muted\">What apps delete from their buckets stays here {} days, then goes for good. \
+             A file an app replaced has its earlier versions in its details.{}</p>{forms}",
+            crate::sync::APP_TRASH_DAYS,
+            if items.len() == 500 {
+                " Only the last 500 are shown."
+            } else {
+                ""
+            }
+        );
+    } else {
+        b += "<section><nav class=\"crumbs\"><a href=\"/drive\">Drive</a><span class=\"muted\"> / </span><strong>Trash</strong></nav>\
+              <p class=\"muted\">Deleted files and folders stay here 30 days, then go for good. \
+              Their copies on the PC are kept a while longer.</p>";
+        if has_buckets {
+            b += "<p><a href=\"/drive/trash?apps=1\">Deleted by apps</a></p>";
+        }
+    }
     if items.is_empty() {
         b += "<p class=\"muted empty\">The trash is empty.</p>";
     } else {

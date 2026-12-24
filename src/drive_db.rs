@@ -68,6 +68,19 @@ CREATE TABLE IF NOT EXISTS replique_spool (
 );
 ";
 
+/// Columns added for apps' buckets (`s3`).
+const ADDED: [(&str, &str, &str); 4] = [
+    // What S3 clients are told identifies the content.
+    ("drive_versions", "etag", "TEXT"),
+    // Headers and metadata an app stored with the file, as JSON.
+    ("drive_versions", "s3_meta", "TEXT"),
+    // Deleted from the box as soon as no version uses it, even while an old
+    // manifest lists it: it was last used in an app's bucket.
+    ("drive_objects", "short", "INTEGER NOT NULL DEFAULT 0"),
+    // A folder an app created itself, as an empty object named `folder/`.
+    ("drive_nodes", "marker", "INTEGER NOT NULL DEFAULT 0"),
+];
+
 pub fn migrate(conn: &Connection, now: i64) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     let has_crc: bool = conn.query_row(
@@ -78,6 +91,20 @@ pub fn migrate(conn: &Connection, now: i64) -> Result<()> {
     if !has_crc {
         conn.execute("ALTER TABLE drive_versions ADD COLUMN crc32 INTEGER", [])?;
     }
+    for (table, column, kind) in ADDED {
+        let there: bool = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(crate::s3_db::SCHEMA)?;
     conn.execute(
         "INSERT OR IGNORE INTO drive_nodes (id, parent, name, dir, created_at, modified_at) \
          VALUES (?, NULL, '', 1, ?, ?)",
@@ -230,6 +257,9 @@ pub struct Version {
     pub added_by: String,
     /// For zip downloads; computed on first need for versions older than it.
     pub crc32: Option<u32>,
+    /// For files apps stored.
+    pub etag: Option<String>,
+    pub s3_meta: Option<String>,
 }
 
 fn version(r: &Row) -> rusqlite::Result<Version> {
@@ -244,11 +274,13 @@ fn version(r: &Row) -> rusqlite::Result<Version> {
         replaced_at: r.get(7)?,
         added_by: r.get(8)?,
         crc32: r.get(9)?,
+        etag: r.get(10)?,
+        s3_meta: r.get(11)?,
     })
 }
 
-const VERSION_COLS: &str =
-    "id, node, object, size, sha256, content_type, created_at, replaced_at, added_by, crc32";
+const VERSION_COLS: &str = "id, node, object, size, sha256, content_type, created_at, replaced_at, \
+                            added_by, crc32, etag, s3_meta";
 
 /// The first and last manifests (by time) that listed an object.
 pub type Span = (i64, i64);
@@ -289,6 +321,54 @@ pub struct NewFile<'a> {
     pub replace: bool,
     pub added_by: &'a str,
     pub now: i64,
+    /// Stored by an app: under exactly this name, or not at all.
+    pub s3: Option<&'a S3Put>,
+}
+
+/// What an app stores along with a file, and what must be there before.
+#[derive(Clone, Debug, Default)]
+pub struct S3Put {
+    pub etag: String,
+    pub meta: Option<String>,
+    pub expect: Expect,
+}
+
+/// A condition on the file being replaced, checked as it is replaced.
+#[derive(Clone, Debug, Default)]
+pub enum Expect {
+    #[default]
+    Anything,
+    Nothing,
+    Etag(String),
+}
+
+/// Why an app's file could not take its place.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The condition on what was there does not hold.
+    Condition,
+    /// A folder with files in it has that name.
+    Folder,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Condition => "what is there is not what the request expected",
+            Self::Folder => "a folder with files in it has that name",
+        })
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The tag S3 clients see for a file no app gave one: with its dash, they do
+/// not take it for an MD5.
+pub fn etag_of(etag: Option<&str>, sha256: &str) -> String {
+    match etag {
+        Some(e) => e.to_string(),
+        None => format!("{}-1", &sha256[..sha256.len().min(32)]),
+    }
 }
 
 /// `name (2).ext`, `name (3).ext`… for the `n`th try.
@@ -449,6 +529,43 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let existing = match (f.s3, existing) {
+            (Some(put), existing) => {
+                let current: Option<String> = match &existing {
+                    Some((id, false)) => Some(tx.query_row(
+                        "SELECT v.etag, v.sha256 FROM drive_nodes n JOIN drive_versions v ON v.id = n.version WHERE n.id = ?",
+                        [id],
+                        |r| {
+                            Ok(etag_of(
+                                r.get::<_, Option<String>>(0)?.as_deref(),
+                                &r.get::<_, String>(1)?,
+                            ))
+                        },
+                    )?),
+                    _ => None,
+                };
+                let holds = match &put.expect {
+                    Expect::Anything => true,
+                    Expect::Nothing => current.is_none(),
+                    Expect::Etag(e) => current.as_deref() == Some(e),
+                };
+                if !holds {
+                    return Err(Refused::Condition.into());
+                }
+                match existing {
+                    // A folder left empty by deletions makes way.
+                    Some((id, true)) => {
+                        if crate::s3_db::holds_keys(&tx, &id)? {
+                            return Err(Refused::Folder.into());
+                        }
+                        trash_in(&tx, &id, f.added_by, f.now)?;
+                        None
+                    }
+                    e => e,
+                }
+            }
+            (None, e) => e,
+        };
         let version = crate::token(16);
         let node_id = match existing {
             Some((id, false)) if f.replace => {
@@ -475,7 +592,7 @@ impl Db {
         };
         tx.execute(
             &format!(
-                "INSERT INTO drive_versions ({VERSION_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
+                "INSERT INTO drive_versions ({VERSION_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)"
             ),
             params![
                 version,
@@ -486,7 +603,9 @@ impl Db {
                 f.content_type,
                 f.now,
                 f.added_by,
-                f.crc32
+                f.crc32,
+                f.s3.map(|s| s.etag.as_str()),
+                f.s3.and_then(|s| s.meta.as_deref())
             ],
         )?;
         touch_parent(&tx, f.parent, f.now)?;
@@ -555,15 +674,7 @@ impl Db {
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute(
-            "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT n.id FROM drive_nodes n JOIN t ON n.parent = t.id) \
-             UPDATE drive_nodes SET trashed_at = ? WHERE id IN t AND trashed_at IS NULL",
-            params![id, now],
-        )?;
-        tx.execute(
-            "UPDATE drive_nodes SET trash_root = 1, trashed_by = ? WHERE id = ?",
-            params![by, id],
-        )?;
+        trash_in(&tx, id, by, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -621,6 +732,15 @@ impl Db {
             bail!("only items in the trash can be deleted for good");
         }
         let sub = "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT n.id FROM drive_nodes n JOIN t ON n.parent = t.id)";
+        if crate::s3_db::in_bucket(&tx, id)? {
+            tx.execute(
+                &format!(
+                    "{sub} UPDATE drive_objects SET short = 1 WHERE hash IN \
+                     (SELECT object FROM drive_versions WHERE node IN t)"
+                ),
+                [id],
+            )?;
+        }
         tx.execute(
             &format!("{sub} DELETE FROM drive_versions WHERE node IN t"),
             [id],
@@ -637,12 +757,15 @@ impl Db {
         Ok(())
     }
 
-    /// Items deleted directly (not along with their folder), newest first.
-    pub fn trash_items(&self) -> Result<Vec<Node>> {
+    /// Items deleted directly (not along with their folder), newest first:
+    /// by people, or by apps (the last 500).
+    pub fn trash_items(&self, apps: bool) -> Result<Vec<Node>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {NODE_COLS} FROM {NODE_FROM} WHERE n.trash_root = 1 AND n.trashed_at IS NOT NULL \
-             ORDER BY n.trashed_at DESC"
+             AND COALESCE(n.trashed_by, '') {} 'app:%' ORDER BY n.trashed_at DESC LIMIT {}",
+            if apps { "LIKE" } else { "NOT LIKE" },
+            if apps { 500 } else { -1 }
         ))?;
         Ok(stmt.query_map([], node)?.collect::<rusqlite::Result<_>>()?)
     }
@@ -657,32 +780,52 @@ impl Db {
         )?)
     }
 
-    /// Trash older than `before`, and versions replaced before it, go for good.
-    pub fn expire_trash_and_versions(&self, before: i64) -> Result<usize> {
+    /// Trash older than `before`, and versions replaced before it, go for
+    /// good; in apps' buckets, those older than `app_before`.
+    pub fn expire_trash_and_versions(&self, before: i64, app_before: i64) -> Result<usize> {
+        let apps = crate::s3_db::IN_BUCKETS;
         let ids: Vec<String> = {
             let conn = self.conn();
-            let mut stmt = conn.prepare(
-                "SELECT id FROM drive_nodes WHERE trash_root = 1 AND trashed_at IS NOT NULL AND trashed_at < ?",
-            )?;
-            stmt.query_map([before], |r| r.get(0))?
+            let mut stmt = conn.prepare(&format!(
+                "{apps} SELECT id FROM drive_nodes WHERE trash_root = 1 AND trashed_at IS NOT NULL \
+                 AND trashed_at < CASE WHEN id IN app THEN ?2 ELSE ?1 END"
+            ))?;
+            stmt.query_map([before, app_before], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
         for id in &ids {
             self.purge(id)?;
         }
-        let versions = self.conn().execute(
-            "DELETE FROM drive_versions WHERE replaced_at IS NOT NULL AND replaced_at < ?",
-            [before],
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            &format!(
+                "{apps} UPDATE drive_objects SET short = 1 WHERE hash IN (SELECT object FROM drive_versions \
+                 WHERE replaced_at IS NOT NULL AND replaced_at < ? AND node IN app)"
+            ),
+            [app_before],
         )?;
+        let versions = tx.execute(
+            &format!(
+                "{apps} DELETE FROM drive_versions WHERE replaced_at IS NOT NULL \
+                 AND replaced_at < CASE WHEN node IN app THEN ?2 ELSE ?1 END"
+            ),
+            [before, app_before],
+        )?;
+        tx.commit()?;
         Ok(ids.len() + versions)
     }
 
     /// Current size of the files under a folder, trash excluded.
     pub fn tree_size(&self, id: &str) -> Result<u64> {
         Ok(self.conn().query_row(
-            "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT n.id FROM drive_nodes n JOIN t ON n.parent = t.id \
-             WHERE n.trashed_at IS NULL) \
-             SELECT COALESCE(SUM(size), 0) FROM drive_nodes WHERE id IN t AND dir = 0 AND trashed_at IS NULL",
+            // From the folders down (CROSS JOIN), once over the files: asked at
+            // every upload into a folder with a limit.
+            "WITH RECURSIVE t(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM t CROSS JOIN drive_nodes n \
+             ON n.parent = t.id WHERE n.dir = 1 AND n.trashed_at IS NULL) \
+             SELECT COALESCE((SELECT size FROM drive_nodes WHERE id = ?1 AND dir = 0 AND trashed_at IS NULL), 0) \
+             + COALESCE((SELECT SUM(n.size) FROM t CROSS JOIN drive_nodes n ON n.parent = t.id \
+             WHERE n.dir = 0 AND n.trashed_at IS NULL), 0)",
             [id],
             |r| r.get(0),
         )?)
@@ -766,7 +909,7 @@ impl Db {
         let id = crate::token(16);
         tx.execute(
             &format!(
-                "INSERT INTO drive_versions ({VERSION_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
+                "INSERT INTO drive_versions ({VERSION_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)"
             ),
             params![
                 id,
@@ -777,7 +920,9 @@ impl Db {
                 v.content_type,
                 now,
                 "admin",
-                v.crc32
+                v.crc32,
+                v.etag,
+                v.s3_meta
             ],
         )?;
         tx.execute(
@@ -862,11 +1007,11 @@ impl Db {
     }
 
     /// Objects no version uses any more, with the span of manifests that
-    /// listed them (`None` if none did).
+    /// listed them (`None` if none did, or if they do not wait for those).
     pub fn unused_objects(&self) -> Result<Vec<(Object, Option<Span>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT hash, sealed, local, remote, first_ref, last_ref FROM drive_objects o \
+            "SELECT hash, sealed, local, remote, IIF(short, NULL, first_ref), last_ref FROM drive_objects o \
              WHERE NOT EXISTS (SELECT 1 FROM drive_versions v WHERE v.object = o.hash)",
         )?;
         Ok(stmt
@@ -1043,6 +1188,19 @@ impl Db {
     }
 }
 
+fn trash_in(tx: &Transaction, id: &str, by: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT n.id FROM drive_nodes n JOIN t ON n.parent = t.id) \
+         UPDATE drive_nodes SET trashed_at = ? WHERE id IN t AND trashed_at IS NULL",
+        params![id, now],
+    )?;
+    tx.execute(
+        "UPDATE drive_nodes SET trash_root = 1, trashed_by = ? WHERE id = ?",
+        params![by, id],
+    )?;
+    Ok(())
+}
+
 fn touch_parent(tx: &Transaction, parent: &str, now: i64) -> Result<()> {
     tx.execute(
         "UPDATE drive_nodes SET modified_at = ? WHERE id = ?",
@@ -1052,16 +1210,21 @@ fn touch_parent(tx: &Transaction, parent: &str, now: i64) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn db() -> Db {
+    pub(crate) fn db() -> Db {
         let dir = std::env::temp_dir().join(format!("partage-test-{}", crate::token(10)));
         std::fs::create_dir_all(&dir).unwrap();
         Db::open(&dir.join("t.db")).unwrap()
     }
 
-    fn file<'a>(parent: &'a str, name: &'a str, object: &'a str, replace: bool) -> NewFile<'a> {
+    pub(crate) fn file<'a>(
+        parent: &'a str,
+        name: &'a str,
+        object: &'a str,
+        replace: bool,
+    ) -> NewFile<'a> {
         NewFile {
             parent,
             name,
@@ -1076,6 +1239,7 @@ mod tests {
             replace,
             added_by: "admin",
             now: 1000,
+            s3: None,
         }
     }
 
@@ -1097,11 +1261,11 @@ mod tests {
         db.trash(&f2.id, "admin", 10).unwrap();
         db.trash(&a.id, "admin", 20).unwrap();
         assert_eq!(db.tree_size(ROOT).unwrap(), 0);
-        assert_eq!(db.trash_items().unwrap().len(), 2);
+        assert_eq!(db.trash_items(false).unwrap().len(), 2);
         db.restore(&a.id).unwrap();
         // x (2).txt was trashed on its own before: it stays in the trash.
         assert_eq!(db.tree_size(ROOT).unwrap(), 88);
-        assert_eq!(db.trash_items().unwrap().len(), 1);
+        assert_eq!(db.trash_items(false).unwrap().len(), 1);
         db.purge(&f2.id).unwrap();
         let unused: Vec<String> = db
             .unused_objects()

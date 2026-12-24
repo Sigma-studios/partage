@@ -25,6 +25,10 @@ const QUIET: Duration = Duration::from_secs(30);
 /// …unless changes keep coming for this long.
 const MAX_WAIT: Duration = Duration::from_secs(300);
 const TRASH_DAYS: i64 = 30;
+/// Files apps delete or replace in their buckets.
+pub const APP_TRASH_DAYS: i64 = 7;
+/// Changes by apps wait this long at most for a manifest.
+const APP_MANIFEST: Duration = Duration::from_secs(3600);
 const GC_EVERY: i64 = 3600;
 const CHECK_EVERY: i64 = 86400;
 /// At most this much is read back from the box by a daily check.
@@ -45,6 +49,14 @@ pub async fn run(app: Arc<App>) {
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
         }
         reload_box(&app);
+        {
+            // Under both locks, so no change falls between them.
+            let mut last = app.drive.last_change.lock().unwrap();
+            let mut by_app = app.drive.app_change.lock().unwrap();
+            if by_app.is_some_and(|t| t.elapsed() >= APP_MANIFEST) {
+                last.get_or_insert(by_app.take().expect("just seen"));
+            }
+        }
         replique::replay_spool(&app).await;
         evict(&app).await;
         let Some(remote) = app.drive.remote() else {
@@ -59,7 +71,9 @@ pub async fn run(app: Arc<App>) {
         if (pending || last_change.is_some()) && dirty_since.is_none() {
             dirty_since = Some(Instant::now());
         }
-        let quiet = last_change.is_none_or(|t| t.elapsed() >= QUIET);
+        // Without a change of the tree to write down, there are only files of
+        // apps to copy: those go in batches.
+        let quiet = last_change.is_some_and(|t| t.elapsed() >= QUIET);
         let waited = dirty_since.is_some_and(|t| t.elapsed() >= MAX_WAIT);
         let work = dirty_since.is_some() && (quiet || waited);
         let heartbeat = replique::server(&app).is_some()
@@ -140,6 +154,8 @@ async fn session(
         }
         let dirty = app.drive.last_change.lock().unwrap().take();
         if dirty.is_some() {
+            // The manifest will have what apps changed too.
+            app.drive.app_change.lock().unwrap().take();
             if let Err(e) = write_manifest(app, remote, &run).await {
                 // Due again.
                 app.drive
@@ -149,7 +165,9 @@ async fn session(
                     .get_or_insert(Instant::now());
                 return Err(e);
             }
-            if app.drive.last_change.lock().unwrap().is_none() {
+            if app.drive.last_change.lock().unwrap().is_none()
+                && app.drive.app_change.lock().unwrap().is_none()
+            {
                 let _ = app.db.delete_setting("drive_dirty");
             }
         }
@@ -265,7 +283,8 @@ async fn write_manifest(
 async fn gc(app: &App, remote: &Remote) -> anyhow::Result<()> {
     let expired = app
         .db
-        .expire_trash_and_versions(now() - TRASH_DAYS * 86400)?;
+        .expire_trash_and_versions(now() - TRASH_DAYS * 86400, now() - APP_TRASH_DAYS * 86400)?;
+    app.db.prune_bucket_folders(now() - 86400)?;
     if expired > 0 {
         tracing::info!("drive: {expired} items left the trash or the versions for good");
         crate::drive::changed(app);
@@ -310,6 +329,13 @@ async fn gc(app: &App, remote: &Remote) -> anyhow::Result<()> {
             let _ = remote
                 .remove(&format!("{}/tmp/{name}", remote.cfg.path))
                 .await;
+        }
+        // Parts of an app's upload whose end this server never recorded.
+        if let Some(file) = name.strip_prefix("part-")
+            && mtime < cutoff
+            && !app.db.part_exists(file)?
+        {
+            let _ = remote.remove(&remote.cfg.part_path(file)).await;
         }
     }
     Ok(())

@@ -28,7 +28,7 @@ const SESSION_TTL: i64 = 30 * 86400;
 const MAX_FAILURES: u32 = 10;
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-pub fn router(app: AppState) -> Router {
+pub fn router(app: AppState, s3: Option<Arc<crate::s3::Endpoint>>) -> Router {
     let uploads = Router::new()
         .route("/admin/upload", post(admin_upload))
         .route("/u/{token}", get(invite_page).post(invite_upload))
@@ -63,7 +63,10 @@ pub fn router(app: AppState) -> Router {
         .route("/apple-touch-icon.png", get(icon_png))
         .merge(uploads)
         .merge(crate::drive_web::router())
+        .merge(crate::s3_web::router())
         .with_state(app)
+        // Before any route: the S3 host has none of the above.
+        .layer(axum::middleware::from_fn_with_state(s3, crate::s3::route))
 }
 
 /// Where the app is reached, for the links it hands out.
@@ -115,10 +118,35 @@ fn internal(e: anyhow::Error) -> Response {
 /// Present in a handler's arguments, it requires a logged-in admin.
 pub struct Admin;
 
+/// Whether a request that changes something comes from partage's own pages (or
+/// from a script). The cookie alone does not say: browsers also send it for
+/// pages of the names beside this one, like the files apps serve on `s3.`.
+fn own_request(method: &Method, headers: &HeaderMap) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return true;
+    }
+    let get = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("?"));
+    match (get("sec-fetch-site"), get("origin")) {
+        (Some(site), _) => matches!(site, "same-origin" | "none"),
+        (None, Some(origin)) => {
+            let host = origin.split_once("://").map(|(_, h)| h);
+            host.is_some() && host == get("host")
+        }
+        (None, None) => true,
+    }
+}
+
 impl FromRequestParts<AppState> for Admin {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, Response> {
+        if !own_request(&parts.method, &parts.headers) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "This request came from another site: refused.",
+            )
+                .into_response());
+        }
         if let Some(t) = cookie(&parts.headers, SESSION_COOKIE)
             && app.db.session_valid(&t, now())
         {
@@ -274,7 +302,11 @@ async fn settings(
         used: app.used(),
         limit: app.limit(),
         webhook: app.webhook().is_some(),
-        drive: crate::drive_web::settings_part(&app, flash.show_key.is_some()),
+        drive: crate::drive_web::settings_part(&app, flash.show_key.is_some())
+            + &crate::s3_web::settings_part(&app).unwrap_or_else(|e| {
+                tracing::error!("s3: {e:#}");
+                String::new()
+            }),
     }))
 }
 
@@ -737,4 +769,32 @@ async fn icon_png() -> Response {
         html::ICON_PNG,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_only_from_own_pages() {
+        let ok = |method: Method, headers: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            h.insert("host", "files.example.com".parse().unwrap());
+            for (k, v) in headers {
+                h.insert(*k, v.parse().unwrap());
+            }
+            own_request(&method, &h)
+        };
+        assert!(ok(Method::POST, &[]));
+        assert!(ok(Method::POST, &[("sec-fetch-site", "same-origin")]));
+        assert!(!ok(Method::POST, &[("sec-fetch-site", "same-site")]));
+        assert!(!ok(Method::PUT, &[("sec-fetch-site", "cross-site")]));
+        assert!(ok(Method::GET, &[("sec-fetch-site", "cross-site")]));
+        assert!(ok(Method::POST, &[("origin", "https://files.example.com")]));
+        assert!(!ok(
+            Method::POST,
+            &[("origin", "https://s3.files.example.com")]
+        ));
+        assert!(!ok(Method::POST, &[("origin", "null")]));
+    }
 }

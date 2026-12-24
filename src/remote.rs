@@ -41,6 +41,11 @@ impl BoxConfig {
         format!("{}/objects/{}/{hash}", self.path, &hash[..2])
     }
 
+    /// A part of an app's upload, waiting for the others.
+    pub fn part_path(&self, file: &str) -> String {
+        format!("{}/tmp/part-{file}", self.path)
+    }
+
     pub fn manifest_path(&self, hash: &str) -> String {
         format!("{}/manifests/{hash}", self.path)
     }

@@ -55,6 +55,10 @@ and upload links; **Settings** holds the storage limit and Discord alerts.
   dropped connection. Paired with [Réplique](https://github.com/Sigma-studios/replique),
   the Storage Box account is created for it, partage reports to it, and the
   PC keeps a verified copy. See [docs/drive.md](docs/drive.md).
+* **S3 for apps**: at `s3.` in front of partage's host name, apps can use
+  folders of the Drive as S3 buckets, each with its own keys and size limit.
+  What an app deletes can be taken back for 7 days. See [docs/s3.md](docs/s3.md), and
+  [docs/s3-apps.md](docs/s3-apps.md) to set up an app.
 
 Data (SQLite database, files, the Drive's key and SSH key) lives in `PARTAGE_DATA`.
 
@@ -98,6 +102,7 @@ checksum; the formats are in [docs/drive-format.md](docs/drive-format.md).
 |---|---|---|
 | `PARTAGE_ADMIN_PASSWORD` | required | the admin password |
 | `PARTAGE_PUBLIC_URL` | from each request | origin of the links handed out |
+| `PARTAGE_S3_URL` | `s3.` before the public host | the S3 endpoint for apps, or `off` ([docs/s3.md](docs/s3.md)) |
 | `PARTAGE_DATA` | `data` | database and files: put it on the volume |
 | `PARTAGE_ADDR` | `0.0.0.0:8080` | listen address |
 | `RUST_LOG` | `partage=info` | log level |

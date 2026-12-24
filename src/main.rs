@@ -18,6 +18,9 @@ mod manifest;
 mod remote;
 mod replique;
 mod restore;
+mod s3;
+mod s3_db;
+mod s3_web;
 mod secret;
 mod store;
 mod sync;
@@ -25,6 +28,7 @@ mod web;
 mod zip;
 
 use anyhow::{Context, bail};
+use axum::serve::ListenerExt;
 use rand::{Rng, distr::Alphanumeric};
 use std::{
     collections::HashMap,
@@ -47,6 +51,9 @@ pub struct Config {
     /// Origin of the links handed out, like `https://files.example.com`;
     /// taken from each request when unset.
     public_url: Option<String>,
+    /// Where apps reach their buckets: a host name of its own, `s3.` before
+    /// the public one unless set. Off without either.
+    s3_url: Option<String>,
 }
 
 /// Named `var` so facade's scan lists the variables read with it.
@@ -62,11 +69,18 @@ impl Config {
         if password.len() < 12 {
             tracing::warn!("PARTAGE_ADMIN_PASSWORD is short: use 12 characters or more");
         }
+        let public_url = var("PARTAGE_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string());
+        let s3_url = match var("PARTAGE_S3_URL") {
+            Some(u) if u.trim() == "off" => None,
+            Some(u) => Some(u.trim().trim_end_matches('/').to_string()),
+            None => public_url.as_deref().and_then(s3::url_beside),
+        };
         Ok(Self {
             password,
             data: var("PARTAGE_DATA").unwrap_or_else(|| "data".into()).into(),
             addr: var("PARTAGE_ADDR").unwrap_or_else(|| DEFAULT_ADDR.into()),
-            public_url: var("PARTAGE_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string()),
+            public_url,
+            s3_url,
         })
     }
 }
@@ -227,14 +241,27 @@ async fn main() -> anyhow::Result<()> {
         html::fmt_bytes(app.limit()),
         app.cfg.data.display()
     );
+    let endpoint = match &app.cfg.s3_url {
+        Some(url) => {
+            let e = s3::Endpoint::new(&app, url)?;
+            tracing::info!("S3 for apps at {}", e.url);
+            Some(Arc::new(e))
+        }
+        None => None,
+    };
     tokio::spawn(store::sweep(app.clone()));
+    tokio::spawn(s3::sweep(app.clone()));
     tokio::spawn(sync::run(app.clone()));
 
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
-        .with_context(|| format!("listening on {addr}"))?;
+        .with_context(|| format!("listening on {addr}"))?
+        // Small answers go out at once, not after the client's delayed ACK.
+        .tap_io(|s| {
+            let _ = s.set_nodelay(true);
+        });
     tracing::info!("listening on {addr}");
-    axum::serve(listener, web::router(app))
+    axum::serve(listener, web::router(app, endpoint))
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())

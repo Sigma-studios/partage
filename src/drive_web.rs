@@ -64,7 +64,7 @@ fn from_script(headers: &HeaderMap) -> bool {
     headers.contains_key("x-fetch")
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -104,6 +104,8 @@ pub(crate) fn internal(e: anyhow::Error) -> Response {
 #[derive(Deserialize, Default)]
 struct PageQuery {
     f: Option<String>,
+    /// In the trash: what apps deleted.
+    apps: Option<String>,
     msg: Option<String>,
     err: Option<String>,
 }
@@ -245,9 +247,10 @@ async fn item_page(
 }
 
 async fn trash_page(_: Admin, State(app): State<AppState>, Query(q): Query<PageQuery>) -> Response {
+    let apps = q.apps.is_some();
     let r = (|| {
         let mut out = Vec::new();
-        for n in app.db.trash_items()? {
+        for n in app.db.trash_items(apps)? {
             let size = app.db.trashed_size(&n.id)?;
             let from = match &n.parent {
                 Some(p) => {
@@ -263,12 +266,25 @@ async fn trash_page(_: Admin, State(app): State<AppState>, Query(q): Query<PageQ
                 from,
             });
         }
-        anyhow::Ok(out)
+        let has_buckets = !app.db.buckets()?.is_empty();
+        let forms = if apps {
+            Some(crate::s3_web::restore_form(&app)?)
+        } else {
+            None
+        };
+        anyhow::Ok((out, has_buckets, forms))
     })();
     match r {
-        Ok(items) => {
+        Ok((items, has_buckets, forms)) => {
             let (flash, error) = q.flash();
-            Html(drive_html::trash(flash, error, &items)).into_response()
+            Html(drive_html::trash(
+                flash,
+                error,
+                &items,
+                has_buckets,
+                forms.as_deref(),
+            ))
+            .into_response()
         }
         Err(e) => internal(e),
     }
@@ -345,6 +361,7 @@ async fn admin_upload(
             replace: true,
             by: "admin".into(),
             limited: false,
+            exact: false,
         },
         body,
     )
@@ -505,7 +522,7 @@ async fn revert(
 }
 
 /// An amount and a unit from a form, in bytes.
-fn bytes(amount: &str, unit: &str) -> Option<u64> {
+pub(crate) fn bytes(amount: &str, unit: &str) -> Option<u64> {
     let amount: f64 = amount.trim().parse().ok()?;
     let scale = match unit {
         "MB" => 1e6,
@@ -874,6 +891,7 @@ async fn link_upload(
             replace: false,
             by: link_actor(&link),
             limited: true,
+            exact: false,
         },
         body,
     )
@@ -968,11 +986,11 @@ pub fn settings_part(app: &App, show_key: bool) -> String {
     })
 }
 
-fn settings_ok(msg: &str) -> Response {
+pub(crate) fn settings_ok(msg: &str) -> Response {
     Redirect::to(&format!("/settings?msg={}#drive", enc(msg))).into_response()
 }
 
-fn settings_err(msg: &str) -> Response {
+pub(crate) fn settings_err(msg: &str) -> Response {
     Redirect::to(&format!("/settings?err={}#drive", enc(msg))).into_response()
 }
 

@@ -335,7 +335,7 @@ pub async fn entries(
     Ok(out)
 }
 
-async fn file_crc(app: &Arc<App>, object: &str, size: u64) -> anyhow::Result<u32> {
+pub(crate) async fn file_crc(app: &Arc<App>, object: &str, size: u64) -> anyhow::Result<u32> {
     let mut h = crc32fast::Hasher::new();
     if size > 0 {
         let mut stream = drive::open_range(app, object, 0, size)

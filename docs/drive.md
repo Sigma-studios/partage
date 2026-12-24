@@ -26,6 +26,8 @@ password reads and writes everything.
   enough to get every file back with its name (`partage drive-restore`), without
   partage or its database.
 
+Apps can store files here too, through an S3 endpoint: [s3.md](s3.md).
+
 Formats: [drive-format.md](drive-format.md).
 
 ## Limits and alerts
@@ -61,11 +63,12 @@ of it.
 
 1. Deleting moves a file or folder to the trash, with everything under it.
    Replacing a file keeps the previous version.
-2. After 30 days, trashed items and replaced versions go for good.
+2. After 30 days, trashed items and replaced versions go for good (7 days for
+   what apps delete in their buckets: see [s3.md](s3.md)).
 3. Manifests are kept on a schedule: all from the last 7 days, the newest of each
    day for 30 days before that, the newest of each 30-day stretch for a year.
 4. An object is deleted from the box (and the VPS) only once no kept manifest
-   lists it.
+   lists it. Those of apps' buckets do not wait for that.
 5. The PC's mirror then moves it aside for its `keepRemovedDays` (30 by default).
 
 ## The sync loop and Réplique
